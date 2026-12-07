@@ -134,39 +134,64 @@ require_env() {
   fi
 }
 
-# Cloud Shell no longer ships Terraform: in its place is a stub that prints
-# install instructions to stdout and exits 0. That defeats command -v and
-# set -e, so terraform_is_real runs `terraform version` and confirms the real
-# version banner rather than trusting the command to merely exist.
+# This script pins Terraform and checks the download against the checksums below.
+# The checksum does not depend on HashiCorp signing keys, so a rotated or leaked key cannot change it.
+terraform_version="1.17.3"
+
+# Cloud Shell ships a terraform stub that prints install instructions and exits 0.
+# A real binary prints a version banner, so this check rejects the stub.
 terraform_is_real() {
-  "${TF_BIN:-terraform}" version 2>/dev/null | grep -q '^Terraform v'
-}
-
-install_terraform() {
-  if ! command -v apt-get >/dev/null 2>&1; then
-    echo "error: terraform is not installed and automatic install requires apt" >&2
-    echo "  install it manually: https://developer.hashicorp.com/terraform/install" >&2
-    exit 2
-  fi
-
-  echo "Terraform not found (Cloud Shell ships a stub, not the real binary). Installing..." >&2
-
-  wget -O - https://apt.releases.hashicorp.com/gpg | sudo gpg --dearmor --yes -o /usr/share/keyrings/hashicorp-archive-keyring.gpg
-  echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/hashicorp-archive-keyring.gpg] https://apt.releases.hashicorp.com $(grep -oP '(?<=UBUNTU_CODENAME=).*' /etc/os-release || lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/hashicorp.list
-  sudo apt-get update && sudo apt-get install -y terraform
-
-  # The stub may be a shell function shadowing the new binary, and bash caches
-  # command lookups — drop both so the freshly installed terraform is used.
-  unset -f terraform 2>/dev/null || true
-  hash -r
+  "${TF_BIN}" version 2>/dev/null | grep -q '^Terraform v'
 }
 
 ensure_terraform() {
+  local platform expected_sha256
+  platform="$(uname -s | tr '[:upper:]' '[:lower:]')_$(uname -m)"
+  case "${platform}" in
+    linux_x86_64)
+      platform=linux_amd64
+      expected_sha256=c020da3e2b9e6ab1484119034bfe4233aa2b1669fc10e2455edded020ccd0510
+      ;;
+    linux_aarch64)
+      platform=linux_arm64
+      expected_sha256=f776c79bfd8ab9c2ddef36a2a2c27b8b44f9cd0ab56f7e6ce1e39e5884a985db
+      ;;
+    darwin_x86_64)
+      platform=darwin_amd64
+      expected_sha256=f5dc415ff9368b0856f3c97c90191bf4715f9f9cfcbd6e9c9926515cd1f9f2c4
+      ;;
+    darwin_arm64)
+      platform=darwin_arm64
+      expected_sha256=1ec818694f4905a016f34daf131ea6e8a058d1c8fb031eca3b63a19d1f22d184
+      ;;
+    *)
+      echo "error: no pinned terraform build for ${platform}" >&2
+      exit 2
+      ;;
+  esac
+
+  local install_dir="${HOME}/.cache/porter-gcp-onboarding/terraform-${terraform_version}"
+  TF_BIN="${install_dir}/terraform"
   if terraform_is_real; then
     return
   fi
 
-  install_terraform
+  require_tool unzip
+
+  echo "Installing Terraform ${terraform_version}..." >&2
+  local zip="terraform_${terraform_version}_${platform}.zip"
+  local download_dir
+  download_dir=$(mktemp -d)
+  curl -fsSL -o "${download_dir}/${zip}" "https://releases.hashicorp.com/terraform/${terraform_version}/${zip}"
+  local actual_sha256
+  actual_sha256=$(shasum -a 256 "${download_dir}/${zip}" 2>/dev/null || sha256sum "${download_dir}/${zip}")
+  if [[ ${actual_sha256%% *} != "${expected_sha256}" ]]; then
+    echo "error: checksum mismatch for ${zip}; refusing to run it" >&2
+    exit 2
+  fi
+  mkdir -p "${install_dir}"
+  unzip -o -q "${download_dir}/${zip}" terraform -d "${install_dir}"
+  rm -rf "${download_dir}"
 
   if ! terraform_is_real; then
     echo "error: terraform install did not produce a working 'terraform' binary" >&2
@@ -253,13 +278,13 @@ run_terraform() {
 
   pushd "${script_dir}" >/dev/null
 
-  "${TF_BIN:-terraform}" init \
+  "${TF_BIN}" init \
     -input=false \
     -reconfigure \
     -backend-config="bucket=${bucket}" \
     -backend-config="prefix=${prefix}"
 
-  "${TF_BIN:-terraform}" apply \
+  "${TF_BIN}" apply \
     -input=false \
     -auto-approve \
     -var "project_id=${gcp_project_id}" \
@@ -283,8 +308,8 @@ notify_porter() {
 
   pushd "${script_dir}" >/dev/null
   local sa_email wif_provider
-  sa_email=$("${TF_BIN:-terraform}" output -raw service_account_email)
-  wif_provider=$("${TF_BIN:-terraform}" output -raw workload_identity_provider)
+  sa_email=$("${TF_BIN}" output -raw service_account_email)
+  wif_provider=$("${TF_BIN}" output -raw workload_identity_provider)
   popd >/dev/null
 
   # Validate the shape of both outputs before notifying Porter. A non-empty
@@ -382,8 +407,6 @@ main() {
     exit 1
   fi
 
-  # ensure_terraform must run a real version check (not require_tool): Cloud
-  # Shell's terraform stub satisfies command -v but provisions nothing.
   ensure_terraform
 
   # Install ERR trap only after the prereq checks pass — anything that
