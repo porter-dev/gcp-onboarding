@@ -141,7 +141,7 @@ terraform_version="1.17.3"
 # Cloud Shell ships a terraform stub that prints install instructions and exits 0.
 # A real binary prints a version banner, so this check rejects the stub.
 terraform_is_real() {
-  "${TF_BIN}" version 2>/dev/null | grep -q '^Terraform v'
+  grep -q '^Terraform v' <<<"$("${TF_BIN}" version 2>/dev/null)"
 }
 
 ensure_terraform() {
